@@ -1,0 +1,321 @@
+<?php
+require_once 'config/database.php';
+checkLogin();
+
+if (!hasPermission('settings')) {
+    die('Access denied');
+}
+
+$conn = getDBConnection();
+
+// Handle create staff account
+if ($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['create_staff'])) {
+    $username = $_POST['staff_username'];
+    $password = password_hash($_POST['staff_password'], PASSWORD_DEFAULT);
+    
+    // Create user
+    $stmt = $conn->prepare("INSERT INTO users (username, password, role) VALUES (?, ?, 'staff')");
+    $stmt->execute([$username, $password]);
+    $user_id = $conn->lastInsertId();
+    
+    // Set permissions
+    $permissions = [
+        'dashboard_access' => isset($_POST['dashboard_access']) ? 1 : 0,
+        'clients_access' => isset($_POST['clients_access']) ? 1 : 0,
+        'gym_access' => isset($_POST['gym_access']) ? 1 : 0,
+        'pos_access' => isset($_POST['pos_access']) ? 1 : 0,
+        'reports_access' => isset($_POST['reports_access']) ? 1 : 0,
+        'packages_items_access' => isset($_POST['packages_items_access']) ? 1 : 0,
+        'social_media_access' => isset($_POST['social_media_access']) ? 1 : 0,
+        'settings_access' => isset($_POST['settings_access']) ? 1 : 0
+    ];
+    
+    $stmt = $conn->prepare("INSERT INTO staff_permissions 
+        (user_id, dashboard_access, clients_access, gym_access, pos_access, reports_access, 
+         packages_items_access, social_media_access, settings_access) 
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)");
+    $stmt->execute([
+        $user_id,
+        $permissions['dashboard_access'],
+        $permissions['clients_access'],
+        $permissions['gym_access'],
+        $permissions['pos_access'],
+        $permissions['reports_access'],
+        $permissions['packages_items_access'],
+        $permissions['social_media_access'],
+        $permissions['settings_access']
+    ]);
+}
+
+// Handle change password
+if ($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['change_password'])) {
+    $current_password = $_POST['current_password'];
+    $new_password = $_POST['new_password'];
+    
+    // Verify current password
+    $stmt = $conn->prepare("SELECT password FROM users WHERE id = ?");
+    $stmt->execute([$_SESSION['user_id']]);
+    $user = $stmt->fetch(PDO::FETCH_ASSOC);
+    
+    if (password_verify($current_password, $user['password'])) {
+        $new_password_hash = password_hash($new_password, PASSWORD_DEFAULT);
+        $stmt = $conn->prepare("UPDATE users SET password = ? WHERE id = ?");
+        $stmt->execute([$new_password_hash, $_SESSION['user_id']]);
+        $message = "Password changed successfully!";
+    } else {
+        $error = "Current password is incorrect!";
+    }
+}
+
+// Handle theme change
+if ($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['change_theme'])) {
+    try {
+        // Check if theme_settings column exists, if not add it
+        $stmt = $conn->query("SHOW COLUMNS FROM users LIKE 'theme_settings'");
+        if ($stmt->rowCount() == 0) {
+            $conn->exec("ALTER TABLE users ADD COLUMN theme_settings TEXT NULL AFTER gym_name");
+        }
+        
+        // Save theme to database for persistence
+        $themeSettings = json_encode([
+            'primary' => $_POST['primary_color'],
+            'background' => $_POST['background_color'],
+            'text' => $_POST['text_color'],
+            'sidebar' => $_POST['sidebar_color'],
+            'accent' => $_POST['accent_color']
+        ]);
+        
+        $stmt = $conn->prepare("UPDATE users SET theme_settings = ? WHERE id = ?");
+        $stmt->execute([$themeSettings, $_SESSION['user_id']]);
+        
+        $success = "Theme applied successfully to all pages!";
+    } catch (Exception $e) {
+        $error = "Error saving theme: " . $e->getMessage();
+    }
+}
+
+// Handle theme reset
+if ($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['reset_theme'])) {
+    try {
+        $stmt = $conn->prepare("UPDATE users SET theme_settings = NULL WHERE id = ?");
+        $stmt->execute([$_SESSION['user_id']]);
+        $success = "Theme reset to default successfully!";
+    } catch (Exception $e) {
+        $error = "Error resetting theme: " . $e->getMessage();
+    }
+}
+
+// Get current theme settings
+$currentTheme = ['primary' => '#4CAF50', 'background' => '#f5f5f5', 'text' => '#333333', 'sidebar' => '#2c3e50', 'accent' => '#e74c3c'];
+try {
+    $stmt = $conn->prepare("SELECT theme_settings FROM users WHERE id = ?");
+    $stmt->execute([$_SESSION['user_id']]);
+    $themeData = $stmt->fetchColumn();
+    if ($themeData) {
+        $savedTheme = json_decode($themeData, true);
+        if ($savedTheme) {
+            $currentTheme = $savedTheme;
+        }
+    }
+} catch (Exception $e) {
+    // Column might not exist yet, ignore error
+}
+
+// Get all staff accounts
+$stmt = $conn->query("SELECT u.*, sp.* FROM users u 
+                      LEFT JOIN staff_permissions sp ON u.id = sp.user_id 
+                      WHERE u.role = 'staff'");
+$staffAccounts = $stmt->fetchAll(PDO::FETCH_ASSOC);
+?>
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Settings - BDE Gym System</title>
+    <link rel="stylesheet" href="assets/css/style.css">
+    <?php
+    // Apply custom theme
+    echo "<style>
+    :root {
+        --primary-color: {$currentTheme['primary']};
+        --background-color: {$currentTheme['background']};
+        --text-primary: {$currentTheme['text']};
+        --sidebar-bg: {$currentTheme['sidebar']};
+        --accent-color: {$currentTheme['accent']};
+    }
+    
+    body {
+        background-color: var(--background-color);
+        color: var(--text-primary);
+    }
+    
+    .sidebar {
+        background: var(--sidebar-bg);
+    }
+    
+    .btn-primary {
+        background: var(--primary-color);
+    }
+    
+    .btn-primary:hover {
+        background: color-mix(in srgb, var(--primary-color) 80%, black);
+    }
+    
+    .stat-box {
+        background: var(--primary-color);
+    }
+    
+    .nav-menu a:hover,
+    .nav-menu a.active {
+        background: var(--primary-color);
+    }
+    </style>";
+    ?>
+</head>
+<body>
+    <?php include 'includes/sidebar.php'; ?>
+    
+    <div class="main-content">
+        <div class="header">
+            <h1>Settings</h1>
+        </div>
+        
+        <?php if (isset($message)): ?>
+            <div class="success-message"><?php echo $message; ?></div>
+        <?php endif; ?>
+        
+        <?php if (isset($error)): ?>
+            <div class="error-message"><?php echo $error; ?></div>
+        <?php endif; ?>
+        
+        <!-- System Theme -->
+        <div class="section">
+            <h2>System Theme Customization</h2>
+            <form method="POST" class="theme-form">
+                <div class="form-row">
+                    <div class="form-group">
+                        <label>Primary Color</label>
+                        <input type="color" name="primary_color" value="<?php echo $currentTheme['primary']; ?>">
+                    </div>
+                    <div class="form-group">
+                        <label>Background Color</label>
+                        <input type="color" name="background_color" value="<?php echo $currentTheme['background']; ?>">
+                    </div>
+                </div>
+                <div class="form-row">
+                    <div class="form-group">
+                        <label>Text Color</label>
+                        <input type="color" name="text_color" value="<?php echo $currentTheme['text']; ?>">
+                    </div>
+                    <div class="form-group">
+                        <label>Sidebar Color</label>
+                        <input type="color" name="sidebar_color" value="<?php echo $currentTheme['sidebar']; ?>">
+                    </div>
+                </div>
+                <div class="form-row">
+                    <div class="form-group">
+                        <label>Accent Color</label>
+                        <input type="color" name="accent_color" value="<?php echo $currentTheme['accent']; ?>">
+                    </div>
+                </div>
+                <button type="submit" name="change_theme" class="btn-primary">Apply Theme to All Pages</button>
+                <button type="submit" name="reset_theme" class="btn-secondary" onclick="return confirm('Are you sure you want to reset to default theme?')">Reset to Default</button>
+            </form>
+        </div>
+        
+        <!-- Create Staff Account -->
+        <div class="section">
+            <h2>Create Staff Account</h2>
+            <form method="POST">
+                <div class="form-row">
+                    <div class="form-group">
+                        <label>Username</label>
+                        <input type="text" name="staff_username" required>
+                    </div>
+                    <div class="form-group">
+                        <label>Password</label>
+                        <input type="text" name="staff_password" required>
+                    </div>
+                </div>
+                
+                <div class="form-group">
+                    <label>Access Permissions</label>
+                    <div class="checkbox-group">
+                        <label><input type="checkbox" name="dashboard_access"> Dashboard</label>
+                        <label><input type="checkbox" name="clients_access"> Clients</label>
+                        <label><input type="checkbox" name="gym_access"> Gym</label>
+                        <label><input type="checkbox" name="pos_access"> POS</label>
+                        <label><input type="checkbox" name="reports_access"> Reports</label>
+                        <label><input type="checkbox" name="packages_items_access"> Packages & Items</label>
+                        <label><input type="checkbox" name="social_media_access"> Social Media</label>
+                        <label><input type="checkbox" name="settings_access"> Settings</label>
+                    </div>
+                </div>
+                
+                <button type="submit" name="create_staff" class="btn-primary">Create Staff Account</button>
+            </form>
+        </div>
+        
+        <!-- Staff Accounts List -->
+        <div class="section">
+            <h2>Staff Accounts</h2>
+            <table class="data-table">
+                <thead>
+                    <tr>
+                        <th>Username</th>
+                        <th>Status</th>
+                        <th>Permissions</th>
+                        <th>Actions</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <?php foreach ($staffAccounts as $staff): ?>
+                    <tr>
+                        <td><?php echo htmlspecialchars($staff['username']); ?></td>
+                        <td><span class="badge active">Active</span></td>
+                        <td>
+                            <?php
+                            $perms = [];
+                            if ($staff['dashboard_access']) $perms[] = 'Dashboard';
+                            if ($staff['clients_access']) $perms[] = 'Clients';
+                            if ($staff['gym_access']) $perms[] = 'Gym';
+                            if ($staff['pos_access']) $perms[] = 'POS';
+                            if ($staff['reports_access']) $perms[] = 'Reports';
+                            if ($staff['packages_items_access']) $perms[] = 'Packages';
+                            if ($staff['social_media_access']) $perms[] = 'Social';
+                            if ($staff['settings_access']) $perms[] = 'Settings';
+                            echo implode(', ', $perms);
+                            ?>
+                        </td>
+                        <td>
+                            <button onclick="editStaff(<?php echo $staff['id']; ?>)" class="btn-small">Edit</button>
+                            <button onclick="deleteStaff(<?php echo $staff['id']; ?>)" class="btn-small btn-danger">Delete</button>
+                        </td>
+                    </tr>
+                    <?php endforeach; ?>
+                </tbody>
+            </table>
+        </div>
+        
+        <!-- Change Password -->
+        <div class="section">
+            <h2>Change Account Password</h2>
+            <form method="POST">
+                <div class="form-group">
+                    <label>Current Password</label>
+                    <input type="password" name="current_password" required>
+                </div>
+                <div class="form-group">
+                    <label>New Password</label>
+                    <input type="password" name="new_password" required>
+                </div>
+                <button type="submit" name="change_password" class="btn-primary">Change Password</button>
+            </form>
+        </div>
+        
+    </div>
+    
+    <script src="assets/js/settings.js"></script>
+</body>
+</html>

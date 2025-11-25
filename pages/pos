@@ -1,0 +1,256 @@
+<?php
+require_once 'config/database.php';
+checkLogin();
+
+if (!hasPermission('pos')) {
+    die('Access denied');
+}
+
+$conn = getDBConnection();
+
+// Handle checkout
+if ($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['checkout'])) {
+    $cart = json_decode($_POST['cart_data'], true);
+    $total = $_POST['total_amount'];
+    $client_id = !empty($_POST['client_id']) ? $_POST['client_id'] : null;
+    
+    // Create sale record
+    $stmt = $conn->prepare("INSERT INTO pos_sales (client_id, total_amount, currency) VALUES (?, ?, 'LBP')");
+    $stmt->execute([$client_id, $total]);
+    $sale_id = $conn->lastInsertId();
+    
+    // Add sale items
+    foreach ($cart as $item) {
+        $stmt = $conn->prepare("INSERT INTO pos_sale_items (sale_id, item_id, quantity, price) VALUES (?, ?, ?, ?)");
+        $stmt->execute([$sale_id, $item['id'], $item['quantity'], $item['price']]);
+        
+        // Update stock
+        $stmt = $conn->prepare("UPDATE items SET stock = stock - ? WHERE id = ?");
+        $stmt->execute([$item['quantity'], $item['id']]);
+    }
+}
+
+// Handle refund
+if ($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['refund'])) {
+    $sale_id = $_POST['sale_id'];
+    
+    // Get sale items to restore stock
+    $stmt = $conn->prepare("SELECT * FROM pos_sale_items WHERE sale_id = ?");
+    $stmt->execute([$sale_id]);
+    $items = $stmt->fetchAll(PDO::FETCH_ASSOC);
+    
+    foreach ($items as $item) {
+        $stmt = $conn->prepare("UPDATE items SET stock = stock + ? WHERE id = ?");
+        $stmt->execute([$item['quantity'], $item['item_id']]);
+    }
+    
+    // Mark as refunded
+    $stmt = $conn->prepare("UPDATE pos_sales SET refunded = 1 WHERE id = ?");
+    $stmt->execute([$sale_id]);
+}
+
+// Handle debt
+if ($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['add_debt'])) {
+    $client_id = $_POST['debt_client_id'];
+    $amount = $_POST['debt_amount'];
+    $description = $_POST['debt_description'];
+    
+    // Get cart data if available to reduce stock
+    if (isset($_POST['cart_data'])) {
+        $cart_data = json_decode($_POST['cart_data'], true);
+        foreach ($cart_data as $item) {
+            // Reduce stock
+            $stmt = $conn->prepare("UPDATE items SET stock = stock - ? WHERE id = ?");
+            $stmt->execute([$item['quantity'], $item['id']]);
+        }
+    }
+    
+    $stmt = $conn->prepare("INSERT INTO debts (client_id, amount, description) VALUES (?, ?, ?)");
+    $stmt->execute([$client_id, $amount, $description]);
+}
+
+// Handle debt payment
+if ($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['pay_debt'])) {
+    $debt_id = $_POST['debt_id'];
+    
+    $stmt = $conn->prepare("UPDATE debts SET paid = 1 WHERE id = ?");
+    $stmt->execute([$debt_id]);
+}
+
+// Get items
+$stmt = $conn->query("SELECT * FROM items WHERE active = 1");
+$items = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+// Get unpaid debts
+$stmt = $conn->query("
+    SELECT d.*, c.name as client_name 
+    FROM debts d 
+    JOIN clients c ON d.client_id = c.id 
+    WHERE d.paid = 0
+");
+$debts = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+// Get recent sales for refunds (today only)
+$stmt = $conn->query("
+    SELECT ps.*, IFNULL(c.name, 'Walk-in') as client_name,
+           GROUP_CONCAT(CONCAT(i.name, ' x', psi.quantity) SEPARATOR ', ') as items_list
+    FROM pos_sales ps
+    LEFT JOIN clients c ON ps.client_id = c.id
+    LEFT JOIN pos_sale_items psi ON ps.id = psi.sale_id
+    LEFT JOIN items i ON psi.item_id = i.id
+    WHERE ps.sale_date = CURDATE() AND ps.refunded = 0
+    GROUP BY ps.id
+    ORDER BY ps.created_at DESC
+    LIMIT 10
+");
+$recentSales = $stmt->fetchAll(PDO::FETCH_ASSOC);
+?>
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>POS - BDE Gym System</title>
+    <link rel="stylesheet" href="assets/css/style.css">
+</head>
+<body>
+    <?php include 'includes/sidebar.php'; ?>
+    
+    <div class="main-content">
+        <div class="header">
+            <h1>Point of Sale</h1>
+        </div>
+        
+        <div class="pos-container">
+            <div class="items-section">
+                <h2>Items</h2>
+                <div class="items-grid">
+                    <?php foreach ($items as $item): ?>
+                    <div class="item-card <?php echo $item['stock'] == 0 ? 'out-of-stock' : ''; ?>" 
+                         data-id="<?php echo $item['id']; ?>"
+                         data-name="<?php echo htmlspecialchars($item['name']); ?>"
+                         data-price="<?php echo $item['price']; ?>"
+                         data-stock="<?php echo $item['stock']; ?>">
+                        <div class="item-name"><?php echo htmlspecialchars($item['name']); ?></div>
+                        <div class="item-price"><?php echo number_format($item['price']); ?> LBP</div>
+                        <div class="item-stock">Stock: <?php echo $item['stock']; ?></div>
+                    </div>
+                    <?php endforeach; ?>
+                </div>
+            </div>
+            
+            <div class="cart-section">
+                <h2>Current Cart</h2>
+                <div id="cart-items"></div>
+                <div class="cart-total">
+                    <strong>Total: </strong>
+                    <span id="cart-total">0 LBP</span>
+                </div>
+                
+                <div class="cart-actions">
+                    <input type="text" id="client_search_pos" placeholder="Client Name (Required for Debt)">
+                    <input type="hidden" id="pos_client_id">
+                    <div class="button-row">
+                        <button onclick="checkout()" class="btn-primary">Checkout Cash</button>
+                        <button onclick="checkoutAsDebt()" class="btn-warning">Add to Debt</button>
+                        <button onclick="clearCart()" class="btn-secondary">Clear Cart</button>
+                    </div>
+                </div>
+            </div>
+        </div>
+        
+        <!-- Refunds Section -->
+        <div class="section">
+            <h2>Recent Sales - Refunds</h2>
+            
+            <table class="data-table">
+                <thead>
+                    <tr>
+                        <th>Client</th>
+                        <th>Items</th>
+                        <th>Amount</th>
+                        <th>Time</th>
+                        <th>Actions</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <?php foreach ($recentSales as $sale): ?>
+                    <tr>
+                        <td><?php echo htmlspecialchars($sale['client_name']); ?></td>
+                        <td><?php echo htmlspecialchars($sale['items_list']); ?></td>
+                        <td><?php echo number_format($sale['total_amount']); ?> LBP</td>
+                        <td><?php echo date('h:i A', strtotime($sale['created_at'])); ?></td>
+                        <td>
+                            <form method="POST" style="display:inline;" onsubmit="return confirm('Are you sure you want to refund this sale?')">
+                                <input type="hidden" name="sale_id" value="<?php echo $sale['id']; ?>">
+                                <button type="submit" name="refund" class="btn-small btn-danger">Refund</button>
+                            </form>
+                        </td>
+                    </tr>
+                    <?php endforeach; ?>
+                </tbody>
+            </table>
+        </div>
+        
+        <!-- Debts Section -->
+        <div class="section">
+            <h2>Debts</h2>
+            <button onclick="showDebtModal()" class="btn-primary">Add Debt</button>
+            
+            <table class="data-table">
+                <thead>
+                    <tr>
+                        <th>Client</th>
+                        <th>Amount</th>
+                        <th>Description</th>
+                        <th>Date</th>
+                        <th>Actions</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <?php foreach ($debts as $debt): ?>
+                    <tr>
+                        <td><?php echo htmlspecialchars($debt['client_name']); ?></td>
+                        <td><?php echo number_format($debt['amount']); ?> LBP</td>
+                        <td><?php echo htmlspecialchars($debt['description']); ?></td>
+                        <td><?php echo date('Y-m-d', strtotime($debt['created_at'])); ?></td>
+                        <td>
+                            <form method="POST" style="display:inline;">
+                                <input type="hidden" name="debt_id" value="<?php echo $debt['id']; ?>">
+                                <button type="submit" name="pay_debt" class="btn-small">Mark Paid</button>
+                            </form>
+                        </td>
+                    </tr>
+                    <?php endforeach; ?>
+                </tbody>
+            </table>
+        </div>
+    </div>
+    
+    <!-- Debt Modal -->
+    <div id="debtModal" class="modal">
+        <div class="modal-content">
+            <span class="close">&times;</span>
+            <h2>Add Debt</h2>
+            <form method="POST">
+                <div class="form-group">
+                    <label>Client</label>
+                    <input type="text" id="debt_client_search" placeholder="Search client...">
+                    <input type="hidden" name="debt_client_id" id="debt_client_id">
+                </div>
+                <div class="form-group">
+                    <label>Amount (LBP)</label>
+                    <input type="number" name="debt_amount" required>
+                </div>
+                <div class="form-group">
+                    <label>Description</label>
+                    <textarea name="debt_description"></textarea>
+                </div>
+                <button type="submit" name="add_debt" class="btn-primary">Add Debt</button>
+            </form>
+        </div>
+    </div>
+    
+    <script src="assets/js/pos.js"></script>
+</body>
+</html>

@@ -1,0 +1,264 @@
+<?php
+require_once __DIR__ . '/../../config/database.php';
+checkLogin();
+
+if (!hasPermission('gym')) {
+    die('Access denied');
+}
+
+$conn = getDBConnection();
+
+// Handle assign package
+if ($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['assign_package'])) {
+    $client_id = $_POST['client_id'];
+    $package_id = $_POST['package_id'];
+    
+    if (empty($client_id)) {
+        $error = "Please select a client first!";
+    } elseif (empty($package_id)) {
+        $error = "Please select a package!";
+    } else {
+        try {
+            // Get package details
+            $stmt = $conn->prepare("SELECT * FROM packages WHERE id = ?");
+            $stmt->execute([$package_id]);
+            $package = $stmt->fetch(PDO::FETCH_ASSOC);
+            
+            if (!$package) {
+                $error = "Package not found!";
+            } else {
+                $start_date = date('Y-m-d');
+                $end_date = date('Y-m-d', strtotime("+{$package['duration_days']} days"));
+                
+                // Deactivate old memberships
+                $stmt = $conn->prepare("UPDATE memberships SET status = 'expired' WHERE client_id = ?");
+                $stmt->execute([$client_id]);
+                
+                // Create new membership
+                $stmt = $conn->prepare("INSERT INTO memberships (client_id, package_id, start_date, end_date, status) 
+                                        VALUES (?, ?, ?, ?, 'active')");
+                $stmt->execute([$client_id, $package_id, $start_date, $end_date]);
+                
+                // Record sale
+                $stmt = $conn->prepare("INSERT INTO package_sales (client_id, package_id, amount, currency) 
+                                        VALUES (?, ?, ?, ?)");
+                $stmt->execute([$client_id, $package_id, $package['price'], $package['currency']]);
+                
+                // Update client status
+                $stmt = $conn->prepare("UPDATE clients SET status = 'active' WHERE id = ?");
+                $stmt->execute([$client_id]);
+                
+                $success = "Package assigned successfully!";
+            }
+        } catch (Exception $e) {
+            $error = "Error assigning package: " . $e->getMessage();
+        }
+    }
+}
+
+// Handle attendance
+if ($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['mark_attendance'])) {
+    $client_id = $_POST['attendance_client_id'];
+    
+    // Check if already marked today
+    $stmt = $conn->prepare("SELECT id FROM attendance WHERE client_id = ? AND attendance_date = CURDATE()");
+    $stmt->execute([$client_id]);
+    
+    if (!$stmt->fetch()) {
+        $stmt = $conn->prepare("INSERT INTO attendance (client_id) VALUES (?)");
+        $stmt->execute([$client_id]);
+    }
+}
+
+// Get packages
+$stmt = $conn->query("SELECT * FROM packages WHERE active = 1");
+$packages = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+// Get today's attendance with client and package info
+$stmt = $conn->query("
+    SELECT a.*, c.name, c.phone, p.name as package_name, m.start_date, m.end_date, m.status,
+           COALESCE(SUM(d.amount), 0) as total_debt
+    FROM attendance a
+    JOIN clients c ON a.client_id = c.id
+    LEFT JOIN memberships m ON c.id = m.client_id AND m.status = 'active'
+    LEFT JOIN packages p ON m.package_id = p.id
+    LEFT JOIN debts d ON c.id = d.client_id AND d.paid = 0
+    WHERE a.attendance_date = CURDATE()
+    GROUP BY a.id
+    ORDER BY a.check_in_time DESC
+");
+$todayAttendance = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+// Handle date filter for attendance history
+$selectedDate = isset($_GET['date']) ? $_GET['date'] : date('Y-m-d');
+if ($selectedDate != date('Y-m-d')) {
+    $stmt = $conn->prepare("
+        SELECT a.*, c.name, c.phone, p.name as package_name, m.start_date, m.end_date, m.status
+        FROM attendance a
+        JOIN clients c ON a.client_id = c.id
+        LEFT JOIN memberships m ON c.id = m.client_id
+        LEFT JOIN packages p ON m.package_id = p.id
+        WHERE a.attendance_date = ?
+        ORDER BY a.check_in_time DESC
+    ");
+    $stmt->execute([$selectedDate]);
+    $dateAttendance = $stmt->fetchAll(PDO::FETCH_ASSOC);
+}
+?>
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Gym - BDE Gym System</title>
+    <link rel="stylesheet" href="assets/css/style.css">
+</head>
+<body>
+    <?php include __DIR__ . '/../includes/sidebar.php'; ?>
+    
+    <div class="main-content">
+        <div class="header">
+            <h1>Gym Management</h1>
+        </div>
+        
+        <?php if (isset($error)): ?>
+            <div class="alert alert-error"><?php echo $error; ?></div>
+        <?php endif; ?>
+        
+        <?php if (isset($success)): ?>
+            <div class="alert alert-success"><?php echo $success; ?></div>
+        <?php endif; ?>
+        
+        <!-- Assign Package Section -->
+        <div class="section">
+            <h2>Assign Monthly Package</h2>
+            <form method="POST" class="assign-package-form">
+                <div class="form-row">
+                    <div class="form-group">
+                        <input type="text" id="client_search" placeholder="Search client by name or phone...">
+                        <input type="hidden" name="client_id" id="client_id">
+                        <div id="client_results"></div>
+                    </div>
+                    <div class="form-group">
+                        <select name="package_id" required>
+                            <option value="">Select Package</option>
+                            <?php foreach ($packages as $package): ?>
+                            <option value="<?php echo $package['id']; ?>">
+                                <?php echo $package['name']; ?> - 
+                                <?php echo $package['currency'] == 'USD' ? '$' : ''; ?>
+                                <?php echo $package['price']; ?>
+                                <?php echo $package['currency'] == 'LBP' ? ' LBP' : ''; ?>
+                                (<?php echo $package['duration_days']; ?> days)
+                            </option>
+                            <?php endforeach; ?>
+                        </select>
+                    </div>
+                    <button type="submit" name="assign_package" class="btn-primary">Assign Package</button>
+                </div>
+            </form>
+        </div>
+        
+        <!-- Attendance Section -->
+        <div class="section">
+            <h2>Attendance Today</h2>
+            <form method="POST" class="attendance-form">
+                <div class="form-row">
+                    <input type="text" id="attendance_search" placeholder="Search client for attendance...">
+                    <input type="hidden" name="attendance_client_id" id="attendance_client_id">
+                    <button type="submit" name="mark_attendance" class="btn-primary">Mark Attendance</button>
+                </div>
+            </form>
+            
+            <!-- Search Filter for Attendance List -->
+            <div class="search-section">
+                <input type="text" id="attendance_filter" placeholder="Search attendance by name, phone, or family..." onkeyup="filterAttendance()">
+            </div>
+            
+            <table class="data-table">
+                <thead>
+                    <tr>
+                        <th>Time</th>
+                        <th>Client Name</th>
+                        <th>Package</th>
+                        <th>Start</th>
+                        <th>End</th>
+                        <th>Status</th>
+                        <th>Actions</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <?php foreach ($todayAttendance as $attendance): ?>
+                    <tr>
+                        <td><?php echo date('h:i A', strtotime($attendance['check_in_time'])); ?></td>
+                        <td>
+                            <?php echo htmlspecialchars($attendance['name']); ?>
+                            <?php if ($attendance['total_debt'] > 0): ?>
+                                <span class="debt-indicator" title="Has debt: <?php echo number_format($attendance['total_debt']); ?> LBP">💰</span>
+                            <?php endif; ?>
+                        </td>
+                        <td><?php echo $attendance['package_name'] ?: '-'; ?></td>
+                        <td><?php echo $attendance['start_date'] ? date('Y-m-d', strtotime($attendance['start_date'])) : '-'; ?></td>
+                        <td><?php echo $attendance['end_date'] ? date('Y-m-d', strtotime($attendance['end_date'])) : '-'; ?></td>
+                        <td>
+                            <?php 
+                            if ($attendance['status'] == 'active' && $attendance['end_date'] && strtotime($attendance['end_date']) >= strtotime(date('Y-m-d'))) {
+                                echo '<span class="badge active">Active</span>';
+                            } elseif ($attendance['end_date'] && strtotime($attendance['end_date']) < strtotime(date('Y-m-d'))) {
+                                echo '<span class="badge expired">Expired</span>';
+                            } else {
+                                echo '<span class="badge no-membership">No Membership</span>';
+                            }
+                            ?>
+                        </td>
+                        <td>
+                            <a href="https://wa.me/<?php echo $attendance['phone']; ?>" target="_blank" class="btn-whatsapp">WhatsApp</a>
+                            <button onclick="deleteAttendance(<?php echo $attendance['id']; ?>)" class="btn-delete">Delete</button>
+                        </td>
+                    </tr>
+                    <?php endforeach; ?>
+                </tbody>
+            </table>
+        </div>
+        
+        <!-- Attendance History -->
+        <div class="section">
+            <h2>Attendance History</h2>
+            <form method="GET" class="date-filter">
+                <input type="date" name="date" value="<?php echo $selectedDate; ?>">
+                <button type="submit">View Date</button>
+            </form>
+            
+            <?php if (isset($dateAttendance)): ?>
+            <table class="data-table">
+                <thead>
+                    <tr>
+                        <th>Time</th>
+                        <th>Client Name</th>
+                        <th>Package</th>
+                        <th>Status</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <?php foreach ($dateAttendance as $attendance): ?>
+                    <tr>
+                        <td><?php echo date('h:i A', strtotime($attendance['check_in_time'])); ?></td>
+                        <td><?php echo htmlspecialchars($attendance['name']); ?></td>
+                        <td><?php echo $attendance['package_name'] ?: '-'; ?></td>
+                        <td>
+                            <?php if ($attendance['status'] == 'active'): ?>
+                                <span class="badge active">Active</span>
+                            <?php else: ?>
+                                <span class="badge expired">Expired</span>
+                            <?php endif; ?>
+                        </td>
+                    </tr>
+                    <?php endforeach; ?>
+                </tbody>
+            </table>
+            <?php endif; ?>
+        </div>
+    </div>
+    
+    <script src="/assets/js/gym.js"></script>
+</body>
+</html>
